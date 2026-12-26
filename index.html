@@ -843,8 +843,6 @@
 
   <script>
     const TDX_CONFIG = {
-      clientId: 'R1511001-152d9875-afd4-4ad5',
-      clientSecret: '9c8b4610-9060-435f-bda8-c9b219f9d49f',
       tokenUrl: 'https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token',
       interCityEtaBase: 'https://tdx.transportdata.tw/api/basic/v2/Bus/EstimatedTimeOfArrival/InterCity',
       cityEtaBase: 'https://tdx.transportdata.tw/api/basic/v2/Bus/EstimatedTimeOfArrival/City',
@@ -857,7 +855,7 @@
     let tdxIntervalTimer = null;
 
     const STORAGE_KEY = 'dyu_ride_ai_v13_full_13lang_sync';
-    const DEFAULT_COORDS = { lat: 24.9617, lon: 120.5834 };
+    const DEFAULT_COORDS = { lat: 23.9617, lon: 120.5834 };
 
     let currentOriginLabel = '大葉大學';
     let currentOriginCoords = null;
@@ -4731,5 +4729,142 @@
       toastTimer = setTimeout(() => toast.classList.add('opacity-0'), 2400);
     }
   </script>
+<script>
+/* ===== 修正：依目前定位查詢 TDX，離開大葉周邊時不再顯示校園寫死資料 ===== */
+(() => {
+  const CITIES = {Keelung:[25.13,121.74],Taipei:[25.04,121.56],NewTaipei:[25.01,121.46],Taoyuan:[24.99,121.30],Hsinchu:[24.81,120.97],HsinchuCounty:[24.84,121.02],MiaoliCounty:[24.56,120.82],Taichung:[24.15,120.67],ChanghuaCounty:[24.00,120.52],NantouCounty:[23.91,120.69],YunlinCounty:[23.71,120.53],Chiayi:[23.48,120.45],ChiayiCounty:[23.46,120.29],Tainan:[23.00,120.21],Kaohsiung:[22.63,120.30],PingtungCounty:[22.67,120.49],YilanCounty:[24.75,121.75],HualienCounty:[23.99,121.60],TaitungCounty:[22.76,121.14],PenghuCounty:[23.57,119.58],KinmenCounty:[24.43,118.32],LienchiangCounty:[26.16,119.95]};
+  const API = 'https://tdx-proxy.alisteryen0707.workers.dev/'; // 部署後改成 Worker 網址
+  let busy = false, lastRun = 0;
+  localStorage.removeItem('tdx_id'); localStorage.removeItem('tdx_secret');
+  const esc = t => String(t).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+  const located = () => !!currentOriginCoords;
+  const local = () => calcDistanceKm(currentGeoLatLon.lat, currentGeoLatLon.lon, DEFAULT_COORDS.lat, DEFAULT_COORDS.lon) <= 15;
+  const show = (lines, status) => {
+    document.getElementById('tdxLiveItems').innerHTML = lines.map(l => `<div>${esc(l)}</div>`).join('');
+    setTextIfExists('tdxSyncStatusText', status);
+  };
+  async function get(path, params) {
+    const r = await fetch(`${API}/${path}?${new URLSearchParams({...params, $format:'JSON'})}`);
+    if (!r.ok) throw new Error('公車資料查詢失敗 ' + r.status);
+    return r.json();
+  }
+  async function query() {
+    if (!located()) return show(['沒有實際定位，請允許定位權限（網頁需用 https 開啟）'], '等待定位');
+    if (busy) return;
+    busy = true; lastRun = Date.now();
+    const lat = currentGeoLatLon.lat.toFixed(3), lon = currentGeoLatLon.lon.toFixed(3);
+    try {
+      show(['查詢附近站牌中…'], 'TDX 查詢中');
+      // 縣市交界處：取最近的兩個縣市，再加公路客運
+      const areas = Object.keys(CITIES).sort((a,b) => calcDistanceKm(lat,lon,...CITIES[a]) - calcDistanceKm(lat,lon,...CITIES[b])).slice(0,2).map(c => 'City/' + c).concat('InterCity');
+      const rows = [];
+      for (const area of areas) {
+        const stops = await get('Stop/' + area, {$spatialFilter:`nearby(StopPosition,${lat},${lon},500)`, $top:15});
+        if (!stops.length) continue;
+        const names = Object.fromEntries(stops.map(s => [s.StopUID, s.StopName.Zh_tw]));
+        const eta = await get('EstimatedTimeOfArrival/' + area, {$filter:Object.keys(names).map(u => `StopUID eq '${u}'`).join(' or ')});
+        eta.forEach(e => { if (e.EstimateTime != null) rows.push({sec:e.EstimateTime, text:`${e.RouteName.Zh_tw}｜${names[e.StopUID]}（${e.Direction === 0 ? '去程' : '返程'}）約 ${Math.ceil(e.EstimateTime/60)} 分`}); });
+      }
+      rows.sort((a,b) => a.sec - b.sec);
+      show(rows.length ? rows.slice(0,8).map(r => r.text) : ['500 公尺內目前沒有即時到站資料'], 'TDX 即時 • ' + new Date().toLocaleTimeString());
+    } catch (e) { show([e.message], 'TDX 錯誤'); }
+    finally { busy = false; }
+  }
+  window.syncTDXNow = query;
+  window.renderTDXBox = () => {};
+  const notice = '<div class="bg-amber-50 border border-amber-200 rounded-2xl p-3 text-[11px] text-amber-800">目前位置不在大葉周邊，校園示範資料已隱藏。附近公車請看 TDX 即時動態。</div>';
+  [['renderLiveNextRunsStrip','liveNextRunsStrip'],['renderNearbyStations','nearbyStationsList'],['renderAdvisorResult','advisorResult']].forEach(([fn,id]) => {
+    const original = window[fn];
+    if (!original) return;
+    window[fn] = () => { if (located() && !local()) { const el = document.getElementById(id); if (el) el.innerHTML = notice; } else original(); };
+  });
+  const sync = window.syncAllSystemData;
+  window.addEventListener('load', () => requestUserLocation());
+  window.syncAllSystemData = (source) => { sync(source); if (source === 'geoSuccess' && Date.now() - lastRun > 60000) query(); };
+})();
+</script>
+<script>
+/* ===== 全台公車：直達路線、首末班車（AI 顧問＋即時時刻頁共用同一份資料） ===== */
+(() => {
+  const API = 'https://你的worker名稱.你的帳號.workers.dev'; // 與上一段相同
+  const CITIES = {Keelung:[25.13,121.74],Taipei:[25.04,121.56],NewTaipei:[25.01,121.46],Taoyuan:[24.99,121.30],Hsinchu:[24.81,120.97],HsinchuCounty:[24.84,121.02],MiaoliCounty:[24.56,120.82],Taichung:[24.15,120.67],ChanghuaCounty:[24.00,120.52],NantouCounty:[23.91,120.69],YunlinCounty:[23.71,120.53],Chiayi:[23.48,120.45],ChiayiCounty:[23.46,120.29],Tainan:[23.00,120.21],Kaohsiung:[22.63,120.30],PingtungCounty:[22.67,120.49],YilanCounty:[24.75,121.75],HualienCounty:[23.99,121.60],TaitungCounty:[22.76,121.14],PenghuCounty:[23.57,119.58],KinmenCounty:[24.43,118.32],LienchiangCounty:[26.16,119.95]};
+  const DAYS = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+  const esc = t => String(t).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  let state = {msg:'請允許定位，再按「分析路線」。', routes:[]}, run = 0;
+  const get = async (path, params = {}) => {
+    const r = await fetch(`${API}/${path}?${new URLSearchParams({...params, $format:'JSON'})}`);
+    if (!r.ok) throw new Error(r.status === 429 ? '查詢太頻繁，請稍後再試' : '公車資料查詢失敗 ' + r.status);
+    return r.json();
+  };
+  const runsOn = (day, offset) => !day || !!day[DAYS[(new Date().getDay() + offset) % 7]];
+  function times(sch, offset, uid) {
+    const out = [];
+    sch.forEach(s => {
+      (s.Timetables || []).filter(t => runsOn(t.ServiceDay, offset)).forEach(t => {
+        const st = t.StopTimes.find(x => x.StopUID === uid) || t.StopTimes[0];
+        if (st) out.push(st.DepartureTime || st.ArrivalTime);
+      });
+      (s.Frequencys || []).filter(f => runsOn(f.ServiceDay, offset)).forEach(f => out.push(f.StartTime, f.EndTime));
+    });
+    return [...new Set(out.filter(Boolean))].sort();
+  }
+  function card(r) {
+    const now = getReferenceHHMM(), t = r.today, next = t.filter(x => x >= now).slice(0, 3);
+    const status = !t.length ? '今日查無班表' : now > t[t.length-1] ? `⚠️ 末班車已過。明日首班 ${r.tomorrow[0] || '查無資料'}` : now < t[0] ? `首班車尚未發車：${t[0]}` : next.length ? '接下來：' + next.join('、') : '';
+    return `<div class="bg-white rounded-3xl p-3.5 border border-slate-200 space-y-1 text-[11px] text-slate-700">
+      <div class="font-black text-sm text-slate-900">${esc(r.name)}</div>
+      <div>${esc(r.board)} 上車${r.alight ? ' → ' + esc(r.alight) + ' 下車' : '（往 ' + esc(r.end) + '）'}</div>
+      <div class="font-bold">首班 ${t[0] || '—'}｜末班 ${t[t.length-1] || '—'}</div>
+      <div class="font-bold text-blue-700">${status}</div>
+      ${r.freq ? '<div class="text-slate-500">部分時段為固定班距，實際時刻請看即時動態</div>' : ''}</div>`;
+  }
+  function render() {
+    const dest = document.getElementById('destInput').value.trim();
+    const link = `https://www.google.com/maps/dir/?api=1&travelmode=transit&destination=${encodeURIComponent(dest)}`;
+    const html = (state.msg ? `<div class="bg-amber-50 border border-amber-200 rounded-2xl p-3 text-[11px] text-amber-800">${esc(state.msg)}</div>` : '')
+      + state.routes.map(card).join('')
+      + (state.routes.length ? '<div class="text-[10px] text-slate-500">時間多為起站發車時刻；國定假日班次可能不同。</div>' : '')
+      + `<a href="${link}" target="_blank" rel="noopener" class="block text-center text-[11px] font-bold text-blue-700 bg-blue-50 rounded-xl py-2">用 Google 地圖查台鐵／捷運／轉乘</a>`;
+    ['advisorResult','timetableContent'].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = html; });
+    setTextIfExists('routeTimetableHeading', '依你的位置與目的地：公車首末班車');
+    document.querySelectorAll('.tt-chip').forEach(b => b.style.display = 'none');
+  }
+  async function plan() {
+    if (!currentOriginCoords) { state = {msg:'需要定位權限才能查詢附近班次。', routes:[]}; return render(); }
+    const me = ++run, {lat, lon} = currentGeoLatLon;
+    const key = document.getElementById('destInput').value.trim().replace(/^(台鐵|臺鐵|高鐵)/, '').replace(/(火車站|車站|站)$/, '');
+    state = {msg:'查詢附近路線中…', routes:[]}; render();
+    try {
+      const areas = Object.keys(CITIES).sort((a,b) => calcDistanceKm(lat,lon,...CITIES[a]) - calcDistanceKm(lat,lon,...CITIES[b])).slice(0,2).map(c => 'City/' + c).concat('InterCity');
+      const direct = [], nearby = [];
+      for (const area of areas) {
+        const stops = await get('Stop/' + area, {$spatialFilter:`nearby(StopPosition,${lat.toFixed(3)},${lon.toFixed(3)},500)`, $top:15});
+        if (!stops.length) continue;
+        const ids = new Set(stops.map(s => s.StopUID));
+        const list = await get('StopOfRoute/' + area, {$filter:`Stops/any(s:${[...ids].map(u => `s/StopUID eq '${u}'`).join(' or ')})`});
+        list.forEach(x => {
+          const i = x.Stops.findIndex(s => ids.has(s.StopUID));
+          if (i < 0 || i === x.Stops.length - 1) return;
+          const to = key && x.Stops.slice(i + 1).find(s => s.StopName.Zh_tw.includes(key));
+          (to ? direct : nearby).push({area, uid:x.RouteUID, dir:x.Direction, stop:x.Stops[i].StopUID, name:x.RouteName.Zh_tw, board:x.Stops[i].StopName.Zh_tw, alight:to ? to.StopName.Zh_tw : '', end:x.Stops[x.Stops.length-1].StopName.Zh_tw});
+        });
+      }
+      const routes = (direct.length ? direct : nearby).slice(0, 4);
+      for (const r of routes) {
+        const sch = await get('Schedule/' + r.area, {$filter:`RouteUID eq '${r.uid}' and Direction eq ${r.dir}`});
+        r.today = times(sch, 0, r.stop); r.tomorrow = times(sch, 1, r.stop); r.freq = sch.some(s => s.Frequencys?.length);
+      }
+      if (me !== run) return;
+      state = {routes, msg: direct.length ? '' : routes.length ? '找不到直達目的地的公車，以下是附近路線，轉乘請用下方地圖。' : '500 公尺內查無公車路線。'};
+    } catch (e) { if (me !== run) return; state = {msg:e.message, routes:[]}; }
+    render();
+  }
+  window.renderAdvisorResult = render;
+  window.renderTimetableView = render;
+  window.analyzeCurrentRoute = plan;
+  const sync = window.syncAllSystemData;
+  window.syncAllSystemData = source => { sync(source); if (source === 'geoSuccess') plan(); };
+})();
+</script>
 </body>
 </html>
